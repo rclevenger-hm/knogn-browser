@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import platform
 import shutil
 import sys
@@ -57,6 +57,37 @@ def total_memory_bytes() -> int | None:
     return None
 
 
+def linux_cgroup_memory_limit() -> int | None:
+    """Smallest visible cgroup-v2 memory.max ceiling on the process hierarchy."""
+    if not sys.platform.startswith("linux"):
+        return None
+    root = Path("/sys/fs/cgroup")
+    try:
+        lines = Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    group = next((line[3:] for line in lines if line.startswith("0::")), None)
+    if group is None:
+        return None
+    relative = PurePosixPath(group)
+    if not relative.is_absolute() or ".." in relative.parts:
+        return None
+    path = root.joinpath(*relative.parts[1:])
+    limits = []
+    while True:
+        try:
+            value = int((path / "memory.max").read_text(encoding="utf-8").strip())
+            if value >= 0:
+                limits.append(value)
+        except (OSError, ValueError):
+            # "max", absent or unreadable controller; inspect visible ancestors.
+            pass
+        if path == root:
+            break
+        path = path.parent
+    return min(limits, default=None)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate a Knogn Chromium build host")
     parser.add_argument("--workspace", type=Path, default=Path.home() / "knogn-chromium")
@@ -82,14 +113,17 @@ def main() -> int:
     if free_gib < args.min_disk_gib:
         failures.append(f"free disk {free_gib:.1f} GiB < required {args.min_disk_gib:.1f} GiB")
 
-    memory = total_memory_bytes()
-    if memory is None:
+    physical_memory = total_memory_bytes()
+    cgroup_limit = linux_cgroup_memory_limit()
+    if physical_memory is None:
         warnings.append("unable to determine physical memory")
+    memory = min((v for v in (physical_memory, cgroup_limit) if v is not None), default=None)
+    if memory is None:
         memory_gib = None
     else:
         memory_gib = gib(memory)
         if memory_gib < args.min_memory_gib:
-            failures.append(f"physical memory {memory_gib:.1f} GiB < Knogn build minimum {args.min_memory_gib:.1f} GiB")
+            failures.append(f"effective memory {memory_gib:.1f} GiB < Knogn build minimum {args.min_memory_gib:.1f} GiB")
         elif memory_gib < 32:
             warnings.append("less than 32 GiB RAM: Chromium build will be slower and may require substantial swap")
 
@@ -104,6 +138,8 @@ def main() -> int:
     print(f"workspace={workspace}")
     print(f"free_disk_gib={free_gib:.1f}")
     print(f"memory_gib={memory_gib:.1f}" if memory_gib is not None else "memory_gib=unknown")
+    if cgroup_limit is not None:
+        print(f"cgroup_memory_limit_gib={gib(cgroup_limit):.1f}")
     for warning in warnings:
         print(f"warning: {warning}")
 
